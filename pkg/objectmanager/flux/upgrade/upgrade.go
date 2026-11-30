@@ -5,16 +5,22 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	"github.com/fluxcd/pkg/runtime/conditions"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	helmchart "helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
+	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/engine"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 )
 
@@ -40,74 +46,74 @@ func conditionChecking(obj client.Object) *metav1.Condition {
 // and checks whether upgrading to it is safe by comparing its CRDs against the respective live
 // cluster CRDs. Returns an UpgradeAllowed condition to track the upgrade allowed status and an error for technical errors.
 // The caller is responsible preventing an upgrade by exiting reconciliation on UpgradeAllowed.Status False and requeuing on UpgradeAllowed.Status Unknonw.
-// UpgradeAllowed.Status Unknown indicates that the upgrade check waits for resources required to check if an upgrade is allowed.
+//
+// UpgradeAllowed.Status Unknown indicates that the upgrade check waits for required resources.
 // UpgradeAllowed.Status False indicates a blocked upgrade that requires user interaction where a user can either migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the obj.Status.Version.
 // UpgradeAllowed.Status True indicates a passed upgrade check where a caller can proceed with updating any managed resources to the requested version.
+//
 // Upgrades are blocked if a CRD version is removed that is still tracked as a stored version.
-func Allowed(ctx context.Context, obj client.Object, pcClient, cpClient client.Client, ociRepoName types.NamespacedName, chartVersion string) (*metav1.Condition, error) {
-	if err := sourcev1.AddToScheme(pcClient.Scheme()); err != nil {
+func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client, cpClient client.Client, ociRepoKey types.NamespacedName, chartVersion string) (*metav1.Condition, error) {
+	l := log.FromContext(ctx)
+	if err := sourcev1.AddToScheme(ociRepoClient.Scheme()); err != nil {
 		return nil, err
 	}
 	var ociRepo sourcev1.OCIRepository
-	if err := pcClient.Get(ctx, ociRepoName, &ociRepo); err != nil {
-		return nil, fmt.Errorf("fetching OCIRepository %q: %w", ociRepoName, err)
+	if err := ociRepoClient.Get(ctx, ociRepoKey, &ociRepo); err != nil {
+		return nil, fmt.Errorf("fetching OCIRepository %q: %w", ociRepoKey, err)
 	}
-	tempName := types.NamespacedName{Name: ociRepoName.Name + "-upgrade-gate", Namespace: ociRepoName.Namespace}
-	var tempRepo sourcev1.OCIRepository
-	if err := pcClient.Get(ctx, tempName, &tempRepo); apierrors.IsNotFound(err) {
-		tempRepo = sourcev1.OCIRepository{
-			Name:      tempName.Name,
-			Namespace: tempName.Namespace,
-			Spec: sourcev1.OCIRepositorySpec{
-				URL:            ociRepo.Spec.URL,
-				Interval:       ociRepo.Spec.Interval,
-				Reference:      &sourcev1.OCIRepositoryRef{Tag: chartVersion},
-				LayerSelector:  ociRepo.Spec.LayerSelector,
-				SecretRef:      ociRepo.Spec.SecretRef,
-				CertSecretRef:  ociRepo.Spec.CertSecretRef,
-				ProxySecretRef: ociRepo.Spec.ProxySecretRef,
-			},
-		}
-		if err := pcClient.Create(ctx, &tempRepo); err != nil {
-			return nil, fmt.Errorf("creating temporary OCIRepository for version %q: %w", chartVersion, err)
-		}
-		return conditionChecking(obj), nil
-	} else if err != nil {
-		return nil, fmt.Errorf("fetching temporary OCIRepository %q: %w", tempName, err)
+	// create or update temp repo
+	tempRepo := sourcev1.OCIRepository{}
+	tempRepo.SetName(ociRepoKey.Name + "upgrade-test")
+	tempRepo.SetNamespace(ociRepoKey.Namespace)
+	res, err := controllerruntime.CreateOrUpdate(ctx, ociRepoClient, &tempRepo, func() error {
+		tempRepo.Spec = ociRepo.Spec
+		tempRepo.Spec.Reference = &sourcev1.OCIRepositoryRef{Tag: chartVersion}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating/updating temporary OCIRepository for version %q: %w", chartVersion, err)
 	}
-
-	if cond := conditions.Get(&tempRepo, fluxmeta.ReadyCondition); cond != nil && cond.Status == "False" {
+	if res != controllerutil.OperationResultNone {
+		// wait for temp repo
 		return conditionChecking(obj), nil
+	}
+	if err := ociRepoClient.Get(ctx, client.ObjectKeyFromObject(&tempRepo), &tempRepo); err != nil {
+		return nil, fmt.Errorf("fetching temporary OCIRepository %q: %w", tempRepo.GetName(), err)
 	}
 	if !conditions.IsTrue(&tempRepo, fluxmeta.ReadyCondition) || tempRepo.Status.Artifact == nil {
+		// wait for temp repo
 		return conditionChecking(obj), nil
 	}
 
-	resp, err := http.Get(tempRepo.Status.Artifact.URL)
+	artifactURL := tempRepo.Status.Artifact.URL
+	httpClient := http.DefaultClient
+	resp, err := httpClient.Get(artifactURL)
 	if err != nil {
-		return nil, fmt.Errorf("downloading chart artifact from %q: %w", tempRepo.Status.Artifact.URL, err)
+		return nil, fmt.Errorf("downloading chart artifact from %q: %w", artifactURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("downloading chart artifact from %q: unexpected status %s", tempRepo.Status.Artifact.URL, resp.Status)
+		return nil, fmt.Errorf("downloading chart artifact from %q: unexpected status %s", artifactURL, resp.Status)
 	}
 	chart, err := loader.LoadArchive(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("loading helm chart archive: %w", err)
 	}
+	chartCRDs, err := crdsFromChart(chart)
+	if err != nil {
+		return nil, fmt.Errorf("extracting CRDs from chart: %w", err)
+	}
 	upgradePairs := []crdUpgrade{}
-	for _, crdObj := range chart.CRDObjects() {
-		var chartCRD apiextensionsv1.CustomResourceDefinition
-		if err := yaml.Unmarshal(crdObj.File.Data, &chartCRD); err != nil {
-			return nil, fmt.Errorf("parsing CRD %q from chart: %w", crdObj.Name, err)
-		}
+	for _, chartCRD := range chartCRDs {
 		var liveCRD apiextensionsv1.CustomResourceDefinition
 		if err := cpClient.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
-			return nil, fmt.Errorf("fetching live CRD %q: %w", chartCRD.Name, err)
+			l.Info("skipped new CRD added with chart upgrade", "crd", chartCRD.Name, "chart version", chartVersion)
+			continue
 		}
 		upgradePairs = append(upgradePairs, crdUpgrade{from: liveCRD, to: chartCRD})
 	}
 	if err := allowed(upgradePairs); err != nil {
+		// upgrade blocked
 		return &metav1.Condition{
 			Type:               upgradeGateConditionType,
 			Status:             metav1.ConditionFalse,
@@ -116,6 +122,11 @@ func Allowed(ctx context.Context, obj client.Object, pcClient, cpClient client.C
 			Message:            err.Error(),
 		}, nil
 	}
+	// check finished; delete temp repo
+	if err := ociRepoClient.Delete(ctx, &tempRepo); err != nil {
+		return nil, fmt.Errorf("deleting temporary OCIRepository %q: %w", tempRepo.GetName(), err)
+	}
+	// upgrade allowed
 	return &metav1.Condition{
 		Type:               upgradeGateConditionType,
 		Status:             metav1.ConditionTrue,
@@ -139,9 +150,43 @@ func allowed(upgrades []crdUpgrade) error {
 				return v.Name == fromVersion.Name
 				// if a fromVersion has been removed, we need to further investigate if the live CRD still tracks this version as a storedVersion
 			}) && slices.Contains(u.from.Status.StoredVersions, fromVersion.Name) {
-				return fmt.Errorf("can't remove CRD %q version %q. Migrate all existing %q resources on your control plane and remove %q from Status.StoredVersions of CRD %q", u.from.Spec.Names.Kind, fromVersion.Name, fromVersion.Name, fromVersion.Name, u.from.Spec.Names.Kind)
+				return fmt.Errorf("removal of CRD %q version %q has been blocked. Migrate all existing %q resources on your control plane and remove %q from Status.StoredVersions of CRD %q", u.from.Spec.Names.Kind, fromVersion.Name, fromVersion.Name, fromVersion.Name, u.from.Spec.Names.Kind)
 			}
 		}
 	}
 	return nil
+}
+
+// crdsFromChart renders the chart templates and extracts all CRD manifests.
+// chart.CRDObjects() cannot be relied upon because it only scans the crds/ directory,
+// but some charts (e.g. the fluxcd community chart) manage their CRDs as regular
+// templates under templates/ instead of placing them in crds/.
+func crdsFromChart(chrt *helmchart.Chart) ([]apiextensionsv1.CustomResourceDefinition, error) {
+	values, err := chartutil.ToRenderValues(chrt, chrt.Values, chartutil.ReleaseOptions{
+		Name: "upgrade-test",
+		// namespace should not be required
+		// Namespace: "default",
+	}, chartutil.DefaultCapabilities)
+	if err != nil {
+		return nil, fmt.Errorf("composing render values: %w", err)
+	}
+	rendered, err := engine.Render(chrt, values)
+	if err != nil {
+		return nil, fmt.Errorf("rendering chart templates: %w", err)
+	}
+	var crds []apiextensionsv1.CustomResourceDefinition
+	for _, content := range rendered {
+		for _, doc := range strings.Split(content, "\n---") {
+			doc = strings.TrimSpace(doc)
+			if doc == "" {
+				continue
+			}
+			var crd apiextensionsv1.CustomResourceDefinition
+			if err := yaml.Unmarshal([]byte(doc), &crd); err != nil {
+				continue
+			}
+			crds = append(crds, crd)
+		}
+	}
+	return crds, nil
 }
