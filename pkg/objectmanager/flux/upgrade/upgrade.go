@@ -44,14 +44,17 @@ func conditionChecking(obj client.Object) *metav1.Condition {
 // UpgradeAllowed.Status False indicates a blocked upgrade that requires user interaction where a user can either migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the obj.Status.Version.
 // UpgradeAllowed.Status True indicates a passed upgrade check where a caller can proceed with updating any managed resources to the requested version.
 // Upgrades are blocked if a CRD version is removed that is still tracked as a stored version.
-func Allowed(ctx context.Context, obj client.Object, cl client.Client, ociRepoName types.NamespacedName, chartVersion string) (*metav1.Condition, error) {
+func Allowed(ctx context.Context, obj client.Object, pcClient, cpClient client.Client, ociRepoName types.NamespacedName, chartVersion string) (*metav1.Condition, error) {
+	if err := sourcev1.AddToScheme(pcClient.Scheme()); err != nil {
+		return nil, err
+	}
 	var ociRepo sourcev1.OCIRepository
-	if err := cl.Get(ctx, ociRepoName, &ociRepo); err != nil {
+	if err := pcClient.Get(ctx, ociRepoName, &ociRepo); err != nil {
 		return nil, fmt.Errorf("fetching OCIRepository %q: %w", ociRepoName, err)
 	}
 	tempName := types.NamespacedName{Name: ociRepoName.Name + "-upgrade-gate", Namespace: ociRepoName.Namespace}
 	var tempRepo sourcev1.OCIRepository
-	if err := cl.Get(ctx, tempName, &tempRepo); apierrors.IsNotFound(err) {
+	if err := pcClient.Get(ctx, tempName, &tempRepo); apierrors.IsNotFound(err) {
 		tempRepo = sourcev1.OCIRepository{
 			Name:      tempName.Name,
 			Namespace: tempName.Namespace,
@@ -65,7 +68,7 @@ func Allowed(ctx context.Context, obj client.Object, cl client.Client, ociRepoNa
 				ProxySecretRef: ociRepo.Spec.ProxySecretRef,
 			},
 		}
-		if err := cl.Create(ctx, &tempRepo); err != nil {
+		if err := pcClient.Create(ctx, &tempRepo); err != nil {
 			return nil, fmt.Errorf("creating temporary OCIRepository for version %q: %w", chartVersion, err)
 		}
 		return conditionChecking(obj), nil
@@ -99,7 +102,7 @@ func Allowed(ctx context.Context, obj client.Object, cl client.Client, ociRepoNa
 			return nil, fmt.Errorf("parsing CRD %q from chart: %w", crdObj.Name, err)
 		}
 		var liveCRD apiextensionsv1.CustomResourceDefinition
-		if err := cl.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
+		if err := cpClient.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
 			return nil, fmt.Errorf("fetching live CRD %q: %w", chartCRD.Name, err)
 		}
 		upgradePairs = append(upgradePairs, crdUpgrade{from: liveCRD, to: chartCRD})
