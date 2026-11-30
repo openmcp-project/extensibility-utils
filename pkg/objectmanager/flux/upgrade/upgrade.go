@@ -208,9 +208,16 @@ func crdsFromChart(chrt *helmchart.Chart) ([]apiextensionsv1.CustomResourceDefin
 			if doc == "" {
 				continue
 			}
+			var typeMeta metav1.TypeMeta
+			if err := yaml.Unmarshal([]byte(doc), &typeMeta); err != nil {
+				continue
+			}
+			if typeMeta.Kind != "CustomResourceDefinition" {
+				continue
+			}
 			var crd apiextensionsv1.CustomResourceDefinition
 			if err := yaml.Unmarshal([]byte(doc), &crd); err != nil {
-				continue
+				return nil, fmt.Errorf("unmarshalling CRD: %w", err)
 			}
 			crds = append(crds, crd)
 		}
