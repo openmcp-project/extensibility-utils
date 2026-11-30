@@ -26,19 +26,20 @@ import (
 )
 
 const (
-	upgradeGateConditionType     = "UpgradeAllowed"
-	upgradeGateReasonPassed      = "Passed"
-	upgradeGateReasonBlocked     = "Blocked"
-	upgradeGateInProgressMessage = "CRDs are being analyzed for breaking version removals"
+	upgradeGateConditionType = "UpgradeAllowed"
+	upgradeGateReasonPassed  = "Passed"
+	upgradeGateReasonBlocked = "Blocked"
 )
 
 // Allowed checks whether upgrading the chart referenced by ociRepoKey to chartVersion is safe
 // by comparing its CRDs against the respective live cluster CRDs.
 // Returns an UpgradeAllowed condition and an error for technical errors.
+//
 // The caller is responsible for preventing an upgrade by exiting reconciliation on UpgradeAllowed.Status False.
+// The caller is also responsible for managing the UpgradeAllowed condition on the tenant object.
 //
 // UpgradeAllowed.Status False indicates a blocked upgrade that requires user interaction where a user can either
-// migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the obj.Status.Version.
+// migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the currently deployed version.
 // UpgradeAllowed.Status True indicates a passed upgrade check where a caller can proceed with updating any
 // managed resources to the requested version.
 //
@@ -127,8 +128,7 @@ func pullChart(ctx context.Context, cl client.Client, ociRepo *sourcev1.OCIRepos
 	return chart, nil
 }
 
-// credentialsFromSecret extracts username and password from a kubernetes.io/dockerconfigjson secret
-// for the given registry host.
+// credentialsFromSecret extracts username and password from a kubernetes.io/dockerconfigjson secret for the given registry host.
 func credentialsFromSecret(ctx context.Context, cl client.Client, key types.NamespacedName, host string) (string, string, error) {
 	var secret corev1.Secret
 	if err := cl.Get(ctx, key, &secret); err != nil {
@@ -138,6 +138,7 @@ func credentialsFromSecret(ctx context.Context, cl client.Client, key types.Name
 	if !ok {
 		return "", "", fmt.Errorf("secret %q missing %q key", key, corev1.DockerConfigJsonKey)
 	}
+	// see https://kubernetes.io/docs/concepts/configuration/secret/#docker-config-secrets for valid docker configuration json example
 	var dockerConfig struct {
 		Auths map[string]struct {
 			Username string `json:"username"`
