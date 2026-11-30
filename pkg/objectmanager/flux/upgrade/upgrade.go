@@ -35,8 +35,10 @@ const (
 // by comparing its CRDs against the respective live cluster CRDs.
 // Returns an UpgradeAllowed condition and an error for technical errors.
 //
-// The caller is responsible for preventing an upgrade by exiting reconciliation on UpgradeAllowed.Status False.
-// The caller is also responsible for managing the UpgradeAllowed condition on the tenant object.
+// The caller is responsible for
+// - preventing an upgrade by exiting reconciliation on UpgradeAllowed.Status False.
+// - managing the UpgradeAllowed condition on the tenant object.
+// - setting up the ociRepoClient scheme to have the flux source-controller v1 api scheme added
 //
 // UpgradeAllowed.Status False indicates a blocked upgrade that requires user interaction where a user can either
 // migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the currently deployed version.
@@ -44,11 +46,8 @@ const (
 // managed resources to the requested version.
 //
 // Upgrades are blocked if a CRD version is removed that is still tracked as a stored version.
-func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client, cpClient client.Client, ociRepoKey types.NamespacedName, chartVersion string) (*metav1.Condition, error) {
+func Allowed(ctx context.Context, ociRepoClient client.Client, cpClient client.Client, ociRepoKey types.NamespacedName, objGeneration int64, chartVersion string) (*metav1.Condition, error) {
 	l := log.FromContext(ctx)
-	if err := sourcev1.AddToScheme(ociRepoClient.Scheme()); err != nil {
-		return nil, err
-	}
 	var ociRepo sourcev1.OCIRepository
 	if err := ociRepoClient.Get(ctx, ociRepoKey, &ociRepo); err != nil {
 		return nil, fmt.Errorf("fetching OCIRepository %q: %w", ociRepoKey, err)
@@ -61,10 +60,13 @@ func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client
 	if err != nil {
 		return nil, fmt.Errorf("extracting CRDs from chart: %w", err)
 	}
-	upgradePairs := []crdUpgrade{}
+	var upgradePairs []crdUpgrade
 	for _, chartCRD := range chartCRDs {
 		var liveCRD apiextensionsv1.CustomResourceDefinition
 		if err := cpClient.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("fetching CRD %q: %w", chartCRD.Name, err)
+			}
 			l.Info("skipped new CRD added with chart upgrade", "crd", chartCRD.Name, "chart version", chartVersion)
 			continue
 		}
@@ -74,7 +76,7 @@ func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client
 		return &metav1.Condition{
 			Type:               upgradeGateConditionType,
 			Status:             metav1.ConditionFalse,
-			ObservedGeneration: obj.GetGeneration(),
+			ObservedGeneration: objGeneration,
 			Reason:             upgradeGateReasonBlocked,
 			Message:            err.Error(),
 		}, nil
@@ -82,7 +84,7 @@ func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client
 	return &metav1.Condition{
 		Type:               upgradeGateConditionType,
 		Status:             metav1.ConditionTrue,
-		ObservedGeneration: obj.GetGeneration(),
+		ObservedGeneration: objGeneration,
 		Reason:             upgradeGateReasonPassed,
 		Message:            "No CRD version is dropped that is still tracked as stored version",
 	}, nil
@@ -90,7 +92,10 @@ func Allowed(ctx context.Context, obj client.Object, ociRepoClient client.Client
 
 // pullChart pulls the helm chart at chartVersion directly from the OCI registry referenced by ociRepo.
 func pullChart(ctx context.Context, cl client.Client, ociRepo *sourcev1.OCIRepository, chartVersion string) (*helmchart.Chart, error) {
-	opts := []helmregistry.ClientOption{}
+	if chartVersion == "" {
+		return nil, fmt.Errorf("chartVersion must not be empty")
+	}
+	var opts []helmregistry.ClientOption
 	// setup auth if required
 	if ociRepo.Spec.SecretRef != nil {
 		host := strings.TrimPrefix(ociRepo.Spec.URL, "oci://")
@@ -133,6 +138,9 @@ func credentialsFromSecret(ctx context.Context, cl client.Client, key types.Name
 	var secret corev1.Secret
 	if err := cl.Get(ctx, key, &secret); err != nil {
 		return "", "", fmt.Errorf("fetching secret: %w", err)
+	}
+	if secret.Type != corev1.SecretTypeDockerConfigJson {
+		return "", "", fmt.Errorf("secret %q has type %q, expected %q", key, secret.Type, corev1.SecretTypeDockerConfigJson)
 	}
 	configJSON, ok := secret.Data[corev1.DockerConfigJsonKey]
 	if !ok {
@@ -204,7 +212,8 @@ func crdsFromChart(chrt *helmchart.Chart) ([]apiextensionsv1.CustomResourceDefin
 	}
 	var crds []apiextensionsv1.CustomResourceDefinition
 	for _, content := range rendered {
-		for _, doc := range strings.Split(content, "\n---") {
+		// Split on "---" document separators; handle both leading and mid-stream separators.
+		for _, doc := range strings.Split(strings.TrimPrefix(content, "---\n"), "\n---") {
 			doc = strings.TrimSpace(doc)
 			if doc == "" {
 				continue
