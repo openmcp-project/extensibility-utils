@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	helmchart "helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -25,47 +24,35 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const (
-	upgradeGateConditionType = "UpgradeAllowed"
-	upgradeGateReasonPassed  = "Passed"
-	upgradeGateReasonBlocked = "Blocked"
-)
+type Result struct {
+	Allowed bool
+	Reason  string
+	Message string
+}
 
-// Allowed checks whether upgrading the chart referenced by ociRepoKey to chartVersion is safe
-// by comparing its CRDs against the respective live cluster CRDs.
-// Returns an UpgradeAllowed condition and an error for technical errors.
-//
-// The caller is responsible for
-// - preventing an upgrade by exiting reconciliation on UpgradeAllowed.Status False.
-// - managing the UpgradeAllowed condition on the tenant object.
-// - setting up the ociRepoClient scheme to have the flux source-controller v1 api scheme added
-//
-// UpgradeAllowed.Status False indicates a blocked upgrade that requires user interaction where a user can either
-// migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the currently deployed version.
-// UpgradeAllowed.Status True indicates a passed upgrade check where a caller can proceed with updating any
-// managed resources to the requested version.
-//
+// Allowed checks whether upgrading the chart referenced by ociRepoKey to chartVersion is safe by comparing its CRDs against the respective live cluster CRDs.
 // Upgrades are blocked if a CRD version is removed that is still tracked as a stored version.
-func Allowed(ctx context.Context, ociRepoClient client.Client, cpClient client.Client, ociRepoKey types.NamespacedName, objGeneration int64, chartVersion string) (*metav1.Condition, error) {
+//
+// Result.Allowed False indicates a blocked upgrade that requires user interaction where a user can either
+// migrate resources to pass the upgrade gate or set the obj.spec.Version back to match the currently deployed version.
+// Result.Allowed True indicates a passed upgrade check where a caller can proceed with updating any
+// managed resources to the requested version.
+func Allowed(ctx context.Context, platformClient, controlPlaneClient client.Client, pullSecret types.NamespacedName, chartURL, chartVersion string) (Result, error) {
 	l := log.FromContext(ctx)
-	var ociRepo sourcev1.OCIRepository
-	if err := ociRepoClient.Get(ctx, ociRepoKey, &ociRepo); err != nil {
-		return nil, fmt.Errorf("fetching OCIRepository %q: %w", ociRepoKey, err)
-	}
-	chart, err := pullChart(ctx, ociRepoClient, &ociRepo, chartVersion)
+	chart, err := pullChart(ctx, platformClient, pullSecret, chartURL, chartVersion)
 	if err != nil {
-		return nil, fmt.Errorf("pulling chart version %q: %w", chartVersion, err)
+		return Result{}, fmt.Errorf("pulling chart version %q: %w", chartVersion, err)
 	}
 	chartCRDs, err := crdsFromChart(chart)
 	if err != nil {
-		return nil, fmt.Errorf("extracting CRDs from chart: %w", err)
+		return Result{}, fmt.Errorf("extracting CRDs from chart: %w", err)
 	}
 	var upgradePairs []crdUpgrade
 	for _, chartCRD := range chartCRDs {
 		var liveCRD apiextensionsv1.CustomResourceDefinition
-		if err := cpClient.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
+		if err := controlPlaneClient.Get(ctx, types.NamespacedName{Name: chartCRD.Name}, &liveCRD); err != nil {
 			if client.IgnoreNotFound(err) != nil {
-				return nil, fmt.Errorf("fetching CRD %q: %w", chartCRD.Name, err)
+				return Result{}, fmt.Errorf("fetching CRD %q: %w", chartCRD.Name, err)
 			}
 			l.Info("skipped new CRD added with chart upgrade", "crd", chartCRD.Name, "chart version", chartVersion)
 			continue
@@ -73,59 +60,47 @@ func Allowed(ctx context.Context, ociRepoClient client.Client, cpClient client.C
 		upgradePairs = append(upgradePairs, crdUpgrade{from: liveCRD, to: chartCRD})
 	}
 	if err := allowed(upgradePairs); err != nil {
-		return &metav1.Condition{
-			Type:               upgradeGateConditionType,
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: objGeneration,
-			Reason:             upgradeGateReasonBlocked,
-			Message:            err.Error(),
+		return Result{
+			Allowed: false,
+			Reason:  "UpgradeBlocked",
+			Message: err.Error(),
 		}, nil
 	}
-	return &metav1.Condition{
-		Type:               upgradeGateConditionType,
-		Status:             metav1.ConditionTrue,
-		ObservedGeneration: objGeneration,
-		Reason:             upgradeGateReasonPassed,
-		Message:            "No CRD version is dropped that is still tracked as stored version",
+	return Result{
+		Allowed: true,
+		Reason:  "UpgradePassed",
+		Message: "No CRD version is dropped that is still tracked as stored version",
 	}, nil
 }
 
-// pullChart pulls the helm chart at chartVersion directly from the OCI registry referenced by ociRepo.
-func pullChart(ctx context.Context, cl client.Client, ociRepo *sourcev1.OCIRepository, chartVersion string) (*helmchart.Chart, error) {
+// pullChart pulls the helm chart at chartVersion directly from the OCI registry at chartURL.
+func pullChart(ctx context.Context, cl client.Client, pullSecret types.NamespacedName, chartURL, chartVersion string) (*helmchart.Chart, error) {
 	if chartVersion == "" {
 		return nil, fmt.Errorf("chartVersion must not be empty")
 	}
+	host := strings.TrimPrefix(chartURL, "oci://")
+	if idx := strings.Index(host, "/"); idx != -1 {
+		host = host[:idx]
+	}
 	var opts []helmregistry.ClientOption
-	// setup auth if required
-	if ociRepo.Spec.SecretRef != nil {
-		host := strings.TrimPrefix(ociRepo.Spec.URL, "oci://")
-		if idx := strings.Index(host, "/"); idx != -1 {
-			host = host[:idx]
-		}
-		username, password, err := credentialsFromSecret(ctx, cl, types.NamespacedName{
-			Name:      ociRepo.Spec.SecretRef.Name,
-			Namespace: ociRepo.GetNamespace(),
-		}, host)
+	if pullSecret != (types.NamespacedName{}) {
+		username, password, err := credentialsFromSecret(ctx, cl, pullSecret, host)
 		if err != nil {
-			return nil, fmt.Errorf("extracting credentials from secret %q: %w", ociRepo.Spec.SecretRef.Name, err)
+			return nil, fmt.Errorf("extracting credentials from secret %q: %w", pullSecret, err)
 		}
 		opts = append(opts, helmregistry.ClientOptAuthorizer(auth.Client{
 			Credential: auth.StaticCredential(host, auth.Credential{Username: username, Password: password}),
 		}))
 	}
-	// setup registry client
 	regClient, err := helmregistry.NewClient(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating registry client: %w", err)
 	}
-	// download the chart
-	// OCIRepository URL is "oci://registry/repo", tag is the chart version
-	ref := strings.TrimPrefix(ociRepo.Spec.URL, "oci://") + ":" + chartVersion
+	ref := strings.TrimPrefix(chartURL, "oci://") + ":" + chartVersion
 	result, err := regClient.Pull(ref)
 	if err != nil {
 		return nil, fmt.Errorf("pulling %q: %w", ref, err)
 	}
-	// load the chart
 	chart, err := loader.LoadArchive(bytes.NewReader(result.Chart.Data))
 	if err != nil {
 		return nil, fmt.Errorf("loading chart archive: %w", err)
