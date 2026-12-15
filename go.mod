@@ -4,10 +4,10 @@ go 1.27.3
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/fluxcd/helm-controller/api v1.7.2
+	github.com/fluxcd/helm-controller/api v1.7.3
 	github.com/fluxcd/pkg/apis/meta v1.40.0
 	github.com/fluxcd/pkg/runtime v0.124.0
-	github.com/fluxcd/source-controller/api v1.10.2
+	github.com/fluxcd/source-controller/api v1.10.3
 	github.com/openmcp-project/controller-utils v0.35.0
 	github.com/stretchr/testify v1.12.1
 	k8s.io/api v0.37.3
